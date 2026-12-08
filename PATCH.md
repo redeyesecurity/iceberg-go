@@ -382,3 +382,25 @@ struct leaf carries bounds 1 and 54 for rows 1, null, (null struct), 54; the
 default mode `full` gives no nested column bounds; a named list element, map
 key and map value carry counts and no bounds. Six changes to the rule each
 fail a test.
+
+## 8. A failed manifest-list Close fails the commit (caver-go#12674)
+
+On an object store a file's `Close` is its PUT. `snapshotProducer.commit`
+wrote the manifest list with `out, err := sp.io.Create(...)` inside an `else`
+block and a deferred `CheckedClose(out, &err)`: the `:=` declared a new `err`
+that shadowed the named return, so the Close error landed in a dead variable.
+During an object-store stall on the lab cluster the manifest-list PUT was
+canceled, the commit went on, and the catalog pointer moved to a snapshot
+whose manifest list did not exist. Every read and append of that table then
+failed until a hand rollback.
+
+The list is now written by `writeManifestList`, which closes the writer and
+the file before it returns and returns either error. Upstream has the same
+shape; this is a candidate to send there.
+
+### Testing
+
+`table/manifest_list_close_12674_test.go`: a FileIO whose manifest-list (or
+manifest) Close fails without persisting makes `commit` return that error and
+no updates, for format v1, v2 and v3; the normal path still persists a
+readable list. The manifest-list test fails on the old code.

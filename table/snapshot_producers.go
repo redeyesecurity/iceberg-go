@@ -897,6 +897,52 @@ func (sp *snapshotProducer) computeOwnManifests(allManifests []iceberg.ManifestF
 	return own, nil
 }
 
+// writeManifestList writes this snapshot's manifest list to path and returns the
+// rows the list adds (format v3; 0 otherwise). The writer and the file are closed
+// before it returns, and an error from either is returned: on an object store the
+// file's Close is the PUT, so a commit must not go on past a failed one
+// (caver-go#12674).
+func (sp *snapshotProducer) writeManifestList(path string, nextSequence int64, parentSnapshot *int64, manifests []iceberg.ManifestFile, relBase string) (addedRows int64, err error) {
+	out, err := sp.io.Create(path)
+	if err != nil {
+		return 0, err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			err = errors.Join(err, out.Close())
+		}
+	}()
+
+	if sp.txn.meta.formatVersion == 3 {
+		firstRowID := sp.txn.meta.NextRowID()
+		writer, werr := iceberg.NewManifestListWriterV3(out, sp.snapshotID, nextSequence, firstRowID, parentSnapshot)
+		if werr != nil {
+			return 0, werr
+		}
+		writer.SetPathBase(relBase)
+		if werr = writer.AddManifests(manifests); werr != nil {
+			return 0, errors.Join(werr, writer.Close())
+		}
+		if werr = writer.Close(); werr != nil {
+			return 0, fmt.Errorf("manifest list %s: close writer: %w", path, werr)
+		}
+		if writer.NextRowID() != nil {
+			addedRows = *writer.NextRowID() - firstRowID
+		}
+	} else if werr := iceberg.WriteManifestListWithBase(sp.txn.meta.formatVersion, out,
+		sp.snapshotID, parentSnapshot, &nextSequence, 0, manifests, relBase); werr != nil {
+		return 0, werr
+	}
+
+	closed = true
+	if cerr := out.Close(); cerr != nil {
+		return 0, fmt.Errorf("manifest list %s: close: %w", path, cerr)
+	}
+
+	return addedRows, nil
+}
+
 func (sp *snapshotProducer) commit(ctx context.Context) (_ []Update, _ []Requirement, err error) {
 	newManifests, err := sp.manifests(ctx)
 	if err != nil {
@@ -949,32 +995,20 @@ func (sp *snapshotProducer) commit(ctx context.Context) (_ []Update, _ []Require
 		}
 		manifestListFilePath = rootPath
 	} else {
-		out, err := sp.io.Create(manifestListFilePath)
-		if err != nil {
-			return nil, nil, err
+		// The manifest list is written and CLOSED here, and any error from the
+		// write or the close fails the commit (caver-go#12674). On an object store
+		// the PUT happens in Close, so a Close error means the file never landed.
+		// This used to be `out, err := ...` with a deferred CheckedClose(out, &err):
+		// the := shadowed the named return, the Close error went into the dead inner
+		// variable, and during a store stall a commit published a snapshot whose
+		// manifest list did not exist.
+		rows, werr := sp.writeManifestList(manifestListFilePath, nextSequence, parentSnapshot, newManifests, relBase)
+		if werr != nil {
+			return nil, nil, werr
 		}
-		defer internal.CheckedClose(out, &err)
-
 		if sp.txn.meta.formatVersion == 3 {
 			firstRowID = sp.txn.meta.NextRowID()
-			writer, err := iceberg.NewManifestListWriterV3(out, sp.snapshotID, nextSequence, firstRowID, parentSnapshot)
-			if err != nil {
-				return nil, nil, err
-			}
-			defer internal.CheckedClose(writer, &err)
-			writer.SetPathBase(relBase)
-			if err = writer.AddManifests(newManifests); err != nil {
-				return nil, nil, err
-			}
-			if writer.NextRowID() != nil {
-				addedRows = *writer.NextRowID() - firstRowID
-			}
-		} else {
-			err = iceberg.WriteManifestListWithBase(sp.txn.meta.formatVersion, out,
-				sp.snapshotID, parentSnapshot, &nextSequence, firstRowID, newManifests, relBase)
-			if err != nil {
-				return nil, nil, err
-			}
+			addedRows = rows
 		}
 	}
 
