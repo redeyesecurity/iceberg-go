@@ -286,7 +286,7 @@ func (t Table) executeOrphanCleanup(ctx context.Context, cfg *orphanCleanupConfi
 		return OrphanCleanupResult{}, fmt.Errorf("failed to get referenced files: %w", err)
 	}
 
-	allFiles, totalSize, err := t.scanFiles(fs, scanLocation, cfg)
+	allFiles, totalSize, err := t.scanFiles(ctx, fs, scanLocation, cfg)
 	if err != nil {
 		return OrphanCleanupResult{}, fmt.Errorf("failed to scan files: %w", err)
 	}
@@ -391,11 +391,19 @@ func (t Table) getReferencedFiles(fs iceio.IO) (map[string]bool, error) {
 	return referenced, nil
 }
 
-func (t Table) scanFiles(fs iceio.IO, location string, cfg *orphanCleanupConfig) ([]string, int64, error) {
+// scanFiles walks every file under location. The walk is the long part of an orphan
+// scan (on a large warehouse it is the whole warehouse, about 1.09M objects on caver-go's
+// csc scheduler) and the fs/blob walkers take no context, so ctx is checked here, on every
+// entry: a canceled scan stops at the next file instead of listing to the end and handing
+// its budget's overrun to whatever the caller runs next (caver-go#13475).
+func (t Table) scanFiles(ctx context.Context, fs iceio.IO, location string, cfg *orphanCleanupConfig) ([]string, int64, error) {
 	var allFiles []string
 	var totalSize int64
 
 	err := walkDirectory(fs, location, func(path string, info stdfs.FileInfo) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if info.IsDir() {
 			return nil
 		}
